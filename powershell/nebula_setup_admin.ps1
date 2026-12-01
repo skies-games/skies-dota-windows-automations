@@ -1,36 +1,48 @@
+#Requires -RunAsAdministrator
+# Install Nebula as a real Windows service (replaces the old scheduled task).
+$ErrorActionPreference = "Stop"
 $nebulaDir = "C:\Users\$env:username\Desktop\nebula"
 $exePath = Join-Path $nebulaDir "nebula.exe"
 $configPath = Join-Path $nebulaDir "config.yaml"
+$SvcName = "Nebula"
 
-$action = New-ScheduledTaskAction `
-    -Execute $exePath `
-    -Argument "-config `"$configPath`"" `
-    -WorkingDirectory $nebulaDir
+if (-not (Test-Path $exePath)) { throw "Missing $exePath" }
+if (-not (Test-Path $configPath)) { throw "Missing $configPath" }
 
-# Network/Wintun often aren't ready at the exact boot moment — delay + retries.
-$trigger = New-ScheduledTaskTrigger -AtStartup
-$trigger.Delay = "PT1M"
+# Fail fast on a bad config rather than installing a service that crash-loops.
+& $exePath -test -config $configPath
+if ($LASTEXITCODE -ne 0) { throw "nebula -test failed (exit $LASTEXITCODE); not installing" }
 
-$settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries `
-    -StartWhenAvailable `
-    -RestartCount 10 `
-    -RestartInterval (New-TimeSpan -Minutes 1) `
-    -ExecutionTimeLimit ([TimeSpan]::Zero) `
-    -MultipleInstances IgnoreNew
+# Drop the old scheduled-task approach if present (two managers fight over one socket).
+foreach ($t in "Nebula", "StartNebulaDelayed") {
+	$task = Get-ScheduledTask -TaskName $t -EA SilentlyContinue
+	if ($task) {
+		Stop-ScheduledTask -TaskName $t -EA SilentlyContinue
+		Unregister-ScheduledTask -TaskName $t -Confirm:$false
+		Write-Host "Removed scheduled task $t"
+	}
+}
 
-$principal = New-ScheduledTaskPrincipal `
-    -UserId "SYSTEM" `
-    -LogonType ServiceAccount `
-    -RunLevel Highest
+Get-Service $SvcName -EA SilentlyContinue | ForEach-Object {
+	Write-Host "Reinstalling existing service $SvcName"
+	Stop-Service $SvcName -Force -EA SilentlyContinue
+	& $exePath -service uninstall | Out-Null
+	Start-Sleep 2
+}
 
-Register-ScheduledTask `
-    -TaskName "Nebula" `
-    -Action $action `
-    -Trigger $trigger `
-    -Settings $settings `
-    -Principal $principal `
-    -Force
+& $exePath -service install -config "`"$configPath`""
+if ($LASTEXITCODE -ne 0) { throw "nebula -service install failed (exit $LASTEXITCODE)" }
 
-Start-Process -FilePath $exePath -ArgumentList "-config `"$configPath`"" -WorkingDirectory $nebulaDir
+Set-Service $SvcName -StartupType Automatic
+
+# Restart on crash instead of dying silently.
+sc.exe failure $SvcName reset= 86400 actions= restart/5000/restart/15000/restart/60000 | Out-Null
+
+Start-Service $SvcName
+Start-Sleep 5
+
+$svc = Get-CimInstance Win32_Service -Filter "Name='$SvcName'"
+Write-Host "service = $($svc.State)  start = $($svc.StartMode)"
+Write-Host "path    = $($svc.PathName)"
+Get-NetIPAddress -InterfaceAlias nebula1 -AddressFamily IPv4 -EA SilentlyContinue |
+	Format-Table IPAddress, PrefixLength -Auto
